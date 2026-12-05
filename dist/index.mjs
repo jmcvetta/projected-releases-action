@@ -58135,6 +58135,7 @@ var require_commonjs3 = __commonJS({
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.EXPANSION_MAX_STEPS = exports2.EXPANSION_MAX_REWRITES = exports2.EXPANSION_MAX_DEPTH = exports2.EXPANSION_MAX_LENGTH = exports2.EXPANSION_MAX = void 0;
     exports2.expand = expand;
+    exports2.default = expand;
     var balanced_match_1 = require_commonjs2();
     var escSlash = "\0SLASH" + Math.random().toFixed(16) + "\0";
     var escOpen = "\0OPEN" + Math.random().toFixed(16) + "\0";
@@ -58161,9 +58162,15 @@ var require_commonjs3 = __commonJS({
       return !isNaN(str) ? parseInt(str, 10) : str.charCodeAt(0);
     }
     function escapeBraces(str) {
+      if (str.indexOf("\\") === -1) {
+        return str;
+      }
       return str.replace(slashPattern, escSlash).replace(openPattern, escOpen).replace(closePattern, escClose).replace(commaPattern, escComma).replace(periodPattern, escPeriod);
     }
     function unescapeBraces(str) {
+      if (str.indexOf("\0") === -1) {
+        return str;
+      }
       return str.replace(escSlashPattern, "\\").replace(escOpenPattern, "{").replace(escClosePattern, "}").replace(escCommaPattern, ",").replace(escPeriodPattern, ".");
     }
     function pushAll(target, items) {
@@ -58324,7 +58331,7 @@ var require_commonjs3 = __commonJS({
         incr *= -1;
         test = gte;
       }
-      const pad = n.some(isPadded);
+      const pad = isPadded(n[0]) || isPadded(n[1]);
       const cost = pad ? width : 1;
       let length = 0;
       for (let i = x; test(i, y) && N.length < max; i += incr) {
@@ -59507,13 +59514,15 @@ var require_commonjs5 = __commonJS({
       return wpe ? n + 12 : n;
     };
     var copyOptions = (o) => {
-      const copy = {};
+      const copy = /* @__PURE__ */ Object.create(null);
       for (const k in o)
         copy[k] = o[k];
       return copy;
     };
+    var noOptions = {};
     var cachedMinimatch = (pattern, options) => {
-      const key = options ? optionsKey(options) : 0;
+      options ||= noOptions;
+      const key = optionsKey(options);
       let mm = cache.get(key)?.get(pattern);
       if (mm)
         return mm;
