@@ -63,35 +63,54 @@ class SyncTest(unittest.TestCase):
         run(self.primary, "git", "worktree", "add", "-b", "caller", str(self.caller), "master")
 
     def merge_stale(self) -> None:
-        """Integrate the stale branch into master by fast-forward, leaving its upstream live."""
+        """Integrate the stale branch into master by fast-forward."""
         run(self.primary, "git", "merge", "--ff-only", "stale")
         run(self.primary, "git", "push", "origin", "master")
 
     def squash_stale(self) -> None:
-        """Integrate the stale branch into master by squash, leaving its upstream live."""
+        """Integrate the stale branch into master by squash."""
         run(self.primary, "git", "merge", "--squash", "stale")
         run(self.primary, "git", "commit", "-m", "integrate stale by squash")
         run(self.primary, "git", "push", "origin", "master")
+
+    def add_remote_master_commit(self) -> None:
+        """Advance remote master in another clone so sync must fetch and pull it."""
+        update = self.root / "remote-update"
+        run(self.root, "git", "clone", str(self.remote), str(update))
+        run(update, "git", "config", "user.name", "Sync Test")
+        run(update, "git", "config", "user.email", "sync@example.invalid")
+        (update / "remote-update.txt").write_text("pulled\n", encoding="utf-8")
+        run(update, "git", "add", "remote-update.txt")
+        run(update, "git", "commit", "-m", "remote update")
+        run(update, "git", "push", "origin", "master")
 
     def sync(self) -> subprocess.CompletedProcess[str]:
         command = 'set -e; eval "$(command wt config shell init bash)"; wt -y sync; pwd'
         return run(self.caller, "bash", "--noprofile", "--norc", "-c", command, env=self.env)
 
-    def test_fast_forward_merged_worktree_is_removed(self) -> None:
-        """A branch whose commits master contains is removed with its worktree."""
-        self.merge_stale()
-        self.sync()
-        self.assertFalse(self.stale.exists())
-        self.assertFalse(branch_exists(self.primary, "stale"))
+    def test_fast_forward_worktrees_survive_while_sync_pulls_and_prunes(self) -> None:
+        """Sync returns to master, pulls and prunes refs without removing local worktrees."""
+        (self.primary / ".git/info/exclude").write_text("local-only.txt\n", encoding="utf-8")
+        local_file = self.stale / "local-only.txt"
+        local_file.write_text("preserve these contents\n", encoding="utf-8")
+        self.assertEqual(run(self.stale, "git", "status", "--porcelain").stdout, "")
 
-    def test_squash_merged_branch_with_live_upstream_is_removed(self) -> None:
-        """A squash merge leaves no shared commit, so ancestry alone proves nothing."""
-        self.squash_stale()
+        self.merge_stale()
+        run(self.primary, "git", "push", "origin", "--delete", "stale")
+        self.add_remote_master_commit()
         result = self.sync()
+
         self.assertEqual(result.returncode, 0)
-        self.assertFalse(self.stale.exists())
-        self.assertFalse(branch_exists(self.primary, "stale"))
-        self.assertTrue(
+        self.assertEqual(result.stdout.splitlines()[-1], str(self.primary))
+        self.assertEqual(run(self.primary, "git", "branch", "--show-current").stdout.strip(), "master")
+        self.assertEqual((self.primary / "remote-update.txt").read_text(encoding="utf-8"), "pulled\n")
+        self.assertTrue(self.stale.is_dir())
+        self.assertTrue(self.caller.is_dir())
+        self.assertTrue(branch_exists(self.primary, "stale"))
+        self.assertTrue(branch_exists(self.primary, "caller"))
+        self.assertEqual(local_file.read_text(encoding="utf-8"), "preserve these contents\n")
+        self.assertEqual(run(self.stale, "git", "status", "--porcelain").stdout, "")
+        self.assertNotEqual(
             run(
                 self.primary,
                 "git",
@@ -99,101 +118,26 @@ class SyncTest(unittest.TestCase):
                 "--verify",
                 "refs/remotes/origin/stale",
                 check=False,
-            ).returncode
-            == 0
-        )
-        self.assertTrue(
-            run(
-                self.remote,
-                "git",
-                "show-ref",
-                "--verify",
-                "refs/heads/stale",
-                check=False,
-            ).returncode
-            == 0
+            ).returncode,
+            0,
         )
 
-    def test_linked_caller_returns_to_master_and_removes_merged_worktrees(self) -> None:
-        """Shell integration leaves the caller in master before merged worktrees are removed."""
-        self.merge_stale()
+    def test_squash_merged_worktree_and_branch_survive(self) -> None:
+        """A squash-integrated branch remains available with its linked worktree."""
+        self.squash_stale()
         result = self.sync()
-        self.assertEqual(result.stdout.splitlines()[-1], str(self.primary))
-        self.assertFalse(self.stale.exists())
-        self.assertFalse(branch_exists(self.primary, "stale"))
-        self.assertFalse(self.caller.exists())
-        self.assertFalse(branch_exists(self.primary, "caller"))
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(self.stale.is_dir())
+        self.assertTrue(branch_exists(self.primary, "stale"))
+        self.assertEqual((self.stale / "tracked.txt").read_text(encoding="utf-8"), "integrated\n")
 
-    def test_merged_direct_branch_with_upstream_is_removed(self) -> None:
-        """An existing remote must not keep a merged local branch alive."""
-        run(self.primary, "git", "branch", "direct", "master")
-        run(self.primary, "git", "push", "-u", "origin", "direct")
-        self.sync()
-        self.assertFalse(branch_exists(self.primary, "direct"))
-
-    def test_merged_linked_branch_with_upstream_is_removed(self) -> None:
-        """Merged cleanup must include linked worktrees whose upstreams still exist."""
+    def test_integrated_branch_without_worktree_survives(self) -> None:
+        """A local branch with no linked worktree is not removed by sync."""
+        run(self.primary, "git", "branch", "branch-only", "stale")
         self.merge_stale()
         self.sync()
-        self.assertFalse(self.stale.exists())
-        self.assertFalse(branch_exists(self.primary, "stale"))
-
-    def test_merged_branch_without_upstream_metadata_is_removed(self) -> None:
-        """A fully integrated branch needs no tracking metadata to be removed."""
-        run(self.primary, "git", "branch", "--unset-upstream", "stale")
-        self.merge_stale()
-        self.sync()
-        self.assertFalse(self.stale.exists())
-        self.assertFalse(branch_exists(self.primary, "stale"))
-
-    def test_unmerged_branch_with_upstream_is_kept(self) -> None:
-        """Cleanup must not remove a worktree that still adds commits."""
-        (self.stale / "new.txt").write_text("unpublished\n", encoding="utf-8")
-        run(self.stale, "git", "add", "new.txt")
-        run(self.stale, "git", "commit", "-m", "unpublished change")
-        run(self.stale, "git", "push", "-u", "origin", "stale")
-        self.sync()
-        self.assertTrue(self.stale.exists())
-        self.assertTrue(branch_exists(self.primary, "stale"))
-
-    def test_unmerged_branch_without_upstream_metadata_is_kept(self) -> None:
-        """A branch missing tracking metadata still guards unpublished commits."""
-        (self.stale / "new.txt").write_text("unpublished\n", encoding="utf-8")
-        run(self.stale, "git", "add", "new.txt")
-        run(self.stale, "git", "commit", "-m", "unpublished change")
-        run(self.primary, "git", "branch", "--unset-upstream", "stale")
-        self.sync()
-        self.assertTrue(self.stale.exists())
-        self.assertTrue(branch_exists(self.primary, "stale"))
-
-    def test_dirty_stale_worktree_is_kept(self) -> None:
-        """Worktrunk skips a dirty worktree silently; user files and the branch survive."""
-        self.merge_stale()
-        (self.stale / "user-data.txt").write_text("keep\n", encoding="utf-8")
-        result = self.sync()
-        self.assertEqual(result.stdout.splitlines()[-1], str(self.primary))
-        self.assertNotIn("could not be removed", result.stderr)
-        self.assertTrue(self.stale.exists())
-        self.assertEqual((self.stale / "user-data.txt").read_text(encoding="utf-8"), "keep\n")
-        self.assertTrue(branch_exists(self.primary, "stale"))
-
-    def test_locked_worktree_is_kept(self) -> None:
-        """An integrated branch must not take a locked worktree."""
-        self.merge_stale()
-        run(self.primary, "git", "worktree", "lock", str(self.stale))
-        self.sync()
-        self.assertTrue(self.stale.exists())
-        self.assertTrue(branch_exists(self.primary, "stale"))
-
-    def test_advanced_worktree_is_kept(self) -> None:
-        """An integrated branch that gained commits is no longer integrated."""
-        self.merge_stale()
-        (self.stale / "later.txt").write_text("later work\n", encoding="utf-8")
-        run(self.stale, "git", "add", "later.txt")
-        run(self.stale, "git", "commit", "-m", "later work")
-        self.sync()
-        self.assertTrue(self.stale.exists())
-        self.assertTrue(branch_exists(self.primary, "stale"))
+        self.assertTrue(branch_exists(self.primary, "branch-only"))
+        self.assertFalse((self.primary / "branch-only").exists())
 
 
 if __name__ == "__main__":
