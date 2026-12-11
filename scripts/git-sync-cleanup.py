@@ -87,7 +87,7 @@ def main() -> None:
                 if subprocess.run(["git", "worktree", "remove", path]).returncode:
                     continue
             if git("rev-parse", "--verify", ref) == tip and branch not in worktrees():
-                subprocess.run(["git", "branch", "-D", "--", branch], check=False)
+                subprocess.run(["git", "update-ref", "-d", ref, tip], check=False)
         except subprocess.CalledProcessError:
             continue
 

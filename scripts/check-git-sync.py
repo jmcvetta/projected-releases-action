@@ -134,10 +134,32 @@ class SyncTest(unittest.TestCase):
 
     def test_failed_lookup_preserves_update(self):
         self.integrate()
+        update = self.root / "failed-lookup-update"
+        run(self.root, "git", "clone", str(self.remote), str(update))
+        run(update, "git", "config", "user.name", "Sync Test")
+        run(update, "git", "config", "user.email", "sync@example.invalid")
+        (update / "after-failure.txt").write_text("updated\n")
+        run(update, "git", "add", "after-failure.txt")
+        run(update, "git", "commit", "-m", "remote update")
+        run(update, "git", "push", "origin", "master")
         (self.root / "fail").touch()
         result = self.sync()
+        self.assertEqual((self.primary / "after-failure.txt").read_text(), "updated\n")
         self.assertIn("cleanup skipped", result.stderr.lower())
         self.assertTrue(self.stale.exists() and self.exists("stale"))
+
+    def test_changed_tip_during_branch_deletion_is_preserved(self):
+        record = self.integrate()
+        self.git("branch", "branch-only", "stale")
+        self.records.write_text(json.dumps([dict(record, headRefName="branch-only")]))
+        original_git = shutil.which("git")
+        replacement = self.git("rev-parse", "caller")
+        wrapper = self.root / "bin" / "git"
+        wrapper.write_text(f'#!/bin/sh\nif [ "$1" = update-ref ] && [ "$3" = refs/heads/branch-only ]; then\n  {original_git} update-ref refs/heads/branch-only {replacement}\nfi\nexec {original_git} "$@"\n')
+        wrapper.chmod(0o755)
+        self.sync()
+        self.assertTrue(self.exists("branch-only"))
+        self.assertEqual(self.git("rev-parse", "branch-only"), replacement)
 
     def test_protected_local_data_and_lock(self):
         record = self.integrate()
