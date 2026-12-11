@@ -21,7 +21,7 @@ wt config shell install
 ```
 
 From a linked worktree, run `wt sync`. It switches the calling shell to the
-master worktree, pulls and prunes remote references, then lets Worktrunk
-remove the branches and worktrees it finds integrated into master, including
-squash-merged ones. Worktrunk keeps the main worktree and every worktree that
-is dirty, locked, or whose branch still contains unpublished changes.
+master worktree, pulls remote updates, and prunes stale remote-tracking
+references. It preserves local branches and linked worktrees, even after their
+changes are integrated into master. Use Worktrunk's explicit cleanup command
+separately when you want to remove them.
