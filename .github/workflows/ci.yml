@@ -235,8 +235,8 @@ jobs:
           installer="$RUNNER_TEMP/worktrunk-installer.sh"
           curl --fail --location --retry 5 --retry-delay 2 --retry-all-errors \
             --output "$installer" \
-            https://github.com/max-sixty/worktrunk/releases/download/v0.80.0/worktrunk-installer.sh
-          echo '53b606fa48b84169180f8881a61f5c31c770645e1d51328032aa5aeb4f2e155a  '"$installer" | sha256sum --check -
+            https://github.com/max-sixty/worktrunk/releases/download/v0.84.0/worktrunk-installer.sh
+          echo '3d164a8feceb384a38736dc5760233bdea89729f18ac594abd5438a7f7a559ed  '"$installer" | sha256sum --check -
           WORKTRUNK_UNMANAGED_INSTALL="$RUNNER_TEMP/worktrunk/bin" sh "$installer"
           echo "$RUNNER_TEMP/worktrunk/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/worktrunk/bin/wt" --version

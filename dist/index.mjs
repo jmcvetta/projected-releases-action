@@ -32012,6 +32012,8 @@ var require_loader = __commonJS({
     var CHOMPING_CLIP = 1;
     var CHOMPING_STRIP = 2;
     var CHOMPING_KEEP = 3;
+    var MAX_SEQ_KEY_ITEMS = 20;
+    var MAX_SEQ_KEY_LENGTH = 256;
     var PATTERN_NON_PRINTABLE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x84\x86-\x9F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/;
     var PATTERN_NON_ASCII_LINE_BREAKS = /[\x85\u2028\u2029]/;
     var PATTERN_FLOW_INDICATORS = /[,\[\]{}]/;
@@ -32321,22 +32323,41 @@ var require_loader = __commonJS({
         }
       }
     }
-    function storeMappingPair(state, _result, overridableKeys, keyTag, keyNode, valueNode, startLine, startLineStart, startPos) {
-      if (Array.isArray(keyNode)) {
-        keyNode = Array.prototype.slice.call(keyNode);
-        for (let index = 0, quantity = keyNode.length; index < quantity; index += 1) {
-          if (Array.isArray(keyNode[index])) {
-            throwError(state, "nested arrays are not supported inside keys");
+    function normalizeKey(key) {
+      if (Array.isArray(key)) {
+        let result = "";
+        for (let index = 0; index < key.length; index++) {
+          if (index === MAX_SEQ_KEY_ITEMS || result.length === MAX_SEQ_KEY_LENGTH) return result + "...";
+          let item = key[index];
+          if (Array.isArray(item)) return null;
+          if (index > 0) result += ",";
+          const remaining = MAX_SEQ_KEY_LENGTH - result.length;
+          if (item === null || item === void 0) {
+            item = "";
+          } else if (typeof item === "object") {
+            const cls = _class(item);
+            if (cls === "[object Object]") item = "[object Object]";
+            else if (cls === "[object Uint8Array]") item = "[Binary]";
           }
-          if (typeof keyNode === "object" && _class(keyNode[index]) === "[object Object]") {
-            keyNode[index] = "[object Object]";
-          }
+          const part = String(item);
+          if (part.length > remaining) return result + part.slice(0, remaining) + "...";
+          result += part;
         }
+        return result;
       }
-      if (typeof keyNode === "object" && _class(keyNode) === "[object Object]") {
-        keyNode = "[object Object]";
+      if (typeof key === "object" && key !== null) {
+        const cls = _class(key);
+        if (cls === "[object Object]") return "[object Object]";
+        if (cls === "[object Uint8Array]") return null;
       }
-      keyNode = String(keyNode);
+      return String(key);
+    }
+    function storeMappingPair(state, _result, overridableKeys, keyTag, keyNode, valueNode, startLine, startLineStart, startPos) {
+      const normalizedKey = normalizeKey(keyNode);
+      if (normalizedKey === null) {
+        throwError(state, Array.isArray(keyNode) ? "nested arrays are not supported inside keys" : "binary keys are not supported");
+      }
+      keyNode = normalizedKey;
       if (_result === null) {
         _result = {};
       }
@@ -58142,11 +58163,13 @@ var require_commonjs3 = __commonJS({
     var escClose = "\0CLOSE" + Math.random().toFixed(16) + "\0";
     var escComma = "\0COMMA" + Math.random().toFixed(16) + "\0";
     var escPeriod = "\0PERIOD" + Math.random().toFixed(16) + "\0";
+    var escRewrittenClose = "\0RCLOS" + Math.random().toFixed(16) + "\0";
     var escSlashPattern = new RegExp(escSlash, "g");
     var escOpenPattern = new RegExp(escOpen, "g");
     var escClosePattern = new RegExp(escClose, "g");
     var escCommaPattern = new RegExp(escComma, "g");
     var escPeriodPattern = new RegExp(escPeriod, "g");
+    var escRewrittenClosePattern = new RegExp(escRewrittenClose, "g");
     var slashPattern = /\\\\/g;
     var openPattern = /\\{/g;
     var closePattern = /\\}/g;
@@ -58171,7 +58194,7 @@ var require_commonjs3 = __commonJS({
       if (str.indexOf("\0") === -1) {
         return str;
       }
-      return str.replace(escSlashPattern, "\\").replace(escOpenPattern, "{").replace(escClosePattern, "}").replace(escCommaPattern, ",").replace(escPeriodPattern, ".");
+      return str.replace(escSlashPattern, "\\").replace(escOpenPattern, "{").replace(escClosePattern, "}").replace(escRewrittenClosePattern, "}").replace(escCommaPattern, ",").replace(escPeriodPattern, ".");
     }
     function pushAll(target, items) {
       for (let i = 0; i < items.length; i++) {
@@ -58234,6 +58257,47 @@ var require_commonjs3 = __commonJS({
       }
       return false;
     }
+    function hasTopLevelSeq(body) {
+      if (body.indexOf("..") === -1) {
+        return false;
+      }
+      let depth = 0;
+      for (let i = 0; i < body.length; i++) {
+        const c = body.charCodeAt(i);
+        if (c === 123) {
+          depth++;
+        } else if (c === 125) {
+          depth--;
+        } else if (depth === 0 && c === 46 && body.charCodeAt(i + 1) === 46 && i + 2 < body.length && !body.startsWith(escRewrittenClose, i + 2)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    function runsPast(str, budget) {
+      const limit = Math.min(str.length, budget.remaining + 1);
+      let depth = 0;
+      let separated = false;
+      for (let i = 0; i < limit; i++) {
+        const c = str.charCodeAt(i);
+        if (c === 123) {
+          depth++;
+        } else if (c === 125) {
+          if (depth > 0) {
+            depth--;
+          } else if (separated) {
+            budget.remaining -= i + 1;
+            return i;
+          }
+        } else if (depth === 0) {
+          if (c === 44 || c === 46 && str.charCodeAt(i + 1) === 46 && str.charCodeAt(i + 2) !== 125 && !str.startsWith(escRewrittenClose, i + 2)) {
+            separated = true;
+          }
+        }
+      }
+      budget.remaining -= str.length;
+      return -1;
+    }
     function parseCommaParts(str, budget) {
       const parts = [];
       let carry = "";
@@ -58276,7 +58340,13 @@ var require_commonjs3 = __commonJS({
       if (str.slice(0, 2) === "{}") {
         str = "\\{\\}" + str.slice(2);
       }
-      return expand_(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, { remaining: maxSteps }, true).map(unescapeBraces);
+      const escaped = escapeBraces(str);
+      const budget = { remaining: maxSteps, rewrote: false };
+      const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
+      if (escaped === str && !budget.rewrote) {
+        return out;
+      }
+      return out.map(unescapeBraces);
     }
     function embrace(str) {
       return "{" + str + "}";
@@ -58376,17 +58446,22 @@ var require_commonjs3 = __commonJS({
       let dropEmpties = false;
       let firstGroup = true;
       let masked = str;
+      let noCommaSet = false;
+      let noRunsPast = false;
+      let pending = "";
       for (; ; ) {
         const m = balancedWithBudget(str, masked, budget);
         if (!m) {
-          return combine(acc, str, [""], max, maxLength, dropEmpties, budget);
+          const tail = pending + str;
+          return combine(acc, tail, [""], max, maxLength, dropEmpties, budget);
         }
         if (m.unmatched) {
           masked = maskUnmatchedOpens(masked, budget);
         }
-        const pre = m.pre;
+        const pre = pending + m.pre;
         const literal = () => combine(acc, pre + "{" + m.body + "}" + m.post, [""], max, maxLength, dropEmpties, budget);
-        if (/\$$/.test(pre)) {
+        if (/\$$/.test(m.pre)) {
+          pending = "";
           acc = combine(acc, pre + "{" + m.body + "}", [""], max, maxLength, dropEmpties && !m.post.length, budget);
           firstGroup = false;
           if (!m.post.length)
@@ -58400,15 +58475,43 @@ var require_commonjs3 = __commonJS({
         const isSequence = isNumericSequence || isAlphaSequence;
         const isOptions = m.body.indexOf(",") >= 0;
         if (!isSequence && !isOptions) {
-          if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
-            rewrites++;
-            str = m.pre + "{" + m.body + escClose + m.post;
-            masked = masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
-            isTop = true;
-            continue;
+          if (m.post.length && !hasTopLevelSeq(m.body)) {
+            if (!noCommaSet && rewrites < maxRewrites) {
+              if (commaSetFollows(m.post, budget)) {
+                rewrites++;
+                budget.rewrote = true;
+                str = m.pre + "{" + m.body + escRewrittenClose + m.post;
+                masked = masked.slice(0, m.end) + escRewrittenClose + masked.slice(m.end + 1);
+                isTop = true;
+                continue;
+              }
+              if (budget.remaining < 0) {
+                return literal();
+              }
+              noCommaSet = true;
+            }
+            if (!noRunsPast) {
+              const past = runsPast(m.post, budget);
+              if (budget.remaining < 0) {
+                return literal();
+              }
+              if (past >= 0) {
+                firstGroup = false;
+                pending = pre + "{" + m.body + "}" + m.post.slice(0, past + 1);
+                str = m.post.slice(past + 1);
+                masked = masked.slice(m.end + 1 + past + 1);
+                continue;
+              }
+              noRunsPast = true;
+            }
           }
-          return literal();
+          firstGroup = false;
+          pending = pre + "{" + m.body + "}";
+          str = m.post;
+          masked = masked.slice(m.end + 1);
+          continue;
         }
+        pending = "";
         if (firstGroup) {
           dropEmpties = isTop && !isSequence;
           firstGroup = false;
@@ -59395,9 +59498,9 @@ var require_unescape = __commonJS({
         return "!" + (0, exports2.unescape)(s.slice(4), { windowsPathsNoEscape, magicalBraces });
       }
       if (magicalBraces) {
-        return windowsPathsNoEscape ? s.replace(/\[([^/\\])\]/g, "$1") : s.replace(/((?!\\).|^)\[([^/\\])\]/g, "$1$2").replace(/\\([^/])/g, "$1");
+        return windowsPathsNoEscape ? s.replace(/\[([^/\\])\]/g, "$1") : s.replace(/\\.|\[([^/\\])\]/g, (match, value) => value ?? match).replace(/\\([^/])/g, "$1");
       }
-      return windowsPathsNoEscape ? s.replace(/\[([^/\\{}])\]/g, "$1") : s.replace(/((?!\\).|^)\[([^/\\{}])\]/g, "$1$2").replace(/\\([^/{}])/g, "$1");
+      return windowsPathsNoEscape ? s.replace(/\[([^/\\{}])\]/g, "$1") : s.replace(/\\.|\[([^/\\{}])\]/g, (match, value) => value ?? match).replace(/\\([^/{}])/g, "$1");
     };
     exports2.unescape = unescape;
   }
@@ -59416,6 +59519,7 @@ var require_commonjs5 = __commonJS({
     var unescape_js_1 = require_unescape();
     var DEFAULT_BRACE_EXPAND_MAX = 1e5;
     var DEFAULT_GLOB_STAR_RECURSION_MAX = 200;
+    var limit = (v) => Number.isFinite(v) ? v : void 0;
     var AWE_KEY = "allowWindowsEscape";
     var minimatch = (p, pattern, options) => {
       (0, assert_valid_pattern_js_1.assertValidPattern)(pattern);
@@ -59459,6 +59563,7 @@ var require_commonjs5 = __commonJS({
       preserveMultipleSlashes: 0,
       windowsNoMagicRoot: 0
     }).map((k, i) => [k, 24 * 3 ** i]));
+    var jsonKey = (o) => JSON.stringify(copyOptions(o), (_, v) => typeof v === "string" ? "s" + v : typeof v === "number" && !Number.isFinite(v) ? "n" + v : v);
     var optionsKey = (o) => {
       let n = 0;
       let wpe = false;
@@ -59485,7 +59590,7 @@ var require_commonjs5 = __commonJS({
             else if (p === "linux")
               n += 9;
             else
-              return JSON.stringify(o);
+              return jsonKey(o);
             break;
           }
           case "optimizationLevel":
@@ -59493,19 +59598,20 @@ var require_commonjs5 = __commonJS({
               break;
             n += v >= 2 ? 1 : v >= 1 ? 0 : 2;
             break;
+          // the same test as Minimatch: only a finite number is a limit
           case "braceExpandMax":
-            if (v !== void 0 && v !== DEFAULT_BRACE_EXPAND_MAX) {
-              return JSON.stringify(o);
+            if ((limit(v) ?? DEFAULT_BRACE_EXPAND_MAX) !== DEFAULT_BRACE_EXPAND_MAX) {
+              return jsonKey(o);
             }
             break;
           case "maxGlobstarRecursion":
-            if (v !== void 0 && v !== DEFAULT_GLOB_STAR_RECURSION_MAX) {
-              return JSON.stringify(o);
+            if ((limit(v) ?? DEFAULT_GLOB_STAR_RECURSION_MAX) !== DEFAULT_GLOB_STAR_RECURSION_MAX) {
+              return jsonKey(o);
             }
             break;
           case "normalize":
             if (v !== void 0)
-              return JSON.stringify(o);
+              return jsonKey(o);
             break;
           default:
             n += (booleanWeights.get(k) ?? 0) * tri(v);
@@ -59596,7 +59702,7 @@ var require_commonjs5 = __commonJS({
       if (options.windowsPathsNoEscape || options[AWE_KEY] === false) {
         p = p.replace(/\[([{}])\]/g, "[\\$1]");
       }
-      return (0, brace_expansion_1.expand)(p, { max: options.braceExpandMax });
+      return (0, brace_expansion_1.expand)(p, { max: limit(options.braceExpandMax) });
     };
     exports2.braceExpand = braceExpand;
     exports2.minimatch.braceExpand = exports2.braceExpand;
@@ -59811,7 +59917,7 @@ var require_commonjs5 = __commonJS({
         (0, assert_valid_pattern_js_1.assertValidPattern)(pattern);
         options = options || {};
         this.options = options;
-        this.maxGlobstarRecursion = options.maxGlobstarRecursion ?? DEFAULT_GLOB_STAR_RECURSION_MAX;
+        this.maxGlobstarRecursion = limit(options.maxGlobstarRecursion) ?? DEFAULT_GLOB_STAR_RECURSION_MAX;
         this.pattern = pattern;
         this.platform = options.platform || defaultPlatform;
         this.isWindows = this.platform === "win32";
@@ -60347,7 +60453,7 @@ var require_commonjs5 = __commonJS({
       // **/*/<rest> -> */**/<rest> <== not valid because ** doesn't follow
       // this WOULD be allowed if ** did follow symlinks, or * didn't
       firstPhasePreProcess(globParts) {
-        const { braceExpandMax = DEFAULT_BRACE_EXPAND_MAX } = this.options;
+        const braceExpandMax = limit(this.options.braceExpandMax) ?? DEFAULT_BRACE_EXPAND_MAX;
         let splitCells = 0;
         const maxSplitCells = 1e6;
         let didSomething = false;
@@ -60564,7 +60670,7 @@ var require_commonjs5 = __commonJS({
           }
           return partial || sawSome;
         }
-        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, /* @__PURE__ */ new Set());
+        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Array(segments.length).fill(-1));
       }
       // Split the pattern into head, tail, and middle of ** delimited
       // parts. The tail has to be at the end, and the others just have to
@@ -60626,10 +60732,9 @@ var require_commonjs5 = __commonJS({
         const [body, need] = bs;
         const after = partial ? fileLength : fileLength - need;
         while (fileIndex <= after) {
-          const key = bodyIndex * (file.length + 1) + fileIndex;
-          if (tried.has(key))
+          if (fileIndex <= tried[bodyIndex])
             return false;
-          tried.add(key);
+          tried[bodyIndex] = fileIndex;
           const m = this.#matchOne(file, body, partial, fileIndex, 0, fileIndex + body.length);
           if (m && globStarDepth < this.maxGlobstarRecursion) {
             const sub = this.#matchGlobStarBodySections(file, bodySegments, fileLength, fileIndex + body.length, bodyIndex + 1, partial, globStarDepth + 1, sawTail, tried);
