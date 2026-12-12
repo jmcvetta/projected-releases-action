@@ -15,7 +15,7 @@
     "cover": "VITEST_COVER=--coverage npm run check"
   },
   "dependencies": {
-    "release-please": "17.11.2",
+    "release-please": "17.12.0",
     "yaml": "^2.9.0"
   },
   "license": "GPL-3.0-or-later",
