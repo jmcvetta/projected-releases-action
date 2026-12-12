@@ -49,6 +49,7 @@ jobs:
               - 'Makefile'
               - '.config/wt.toml'
               - 'scripts/check-git-sync.py'
+              - 'scripts/git-sync-cleanup.py'
               - '.github/workflows/ci.yml'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
