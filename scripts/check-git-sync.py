@@ -182,6 +182,35 @@ json.dump({"data": {"repository": aliases}}, sys.stdout)
     def publish_upstream(self, branch: str) -> None:
         run(self.primary, "git", "push", "-u", "origin", branch)
 
+    def branch_only_result(self, branch: str, **overrides: object) -> dict[str, object]:
+        return {
+            "kind": "branch_only",
+            "branch": branch,
+            "pruned": False,
+            "branch_outcome": "retained_unmerged",
+            "branch_checked_out_at": None,
+            "detached_worktree": None,
+            **overrides,
+        }
+
+    def create_branch_only_disagreement(self, name: str = "direct") -> str:
+        tip = oid(self.primary, "refs/heads/stale")
+        run(self.primary, "git", "branch", name, tip)
+        return tip
+
+    def write_fake_wt_json(self, stdout: str, *, returncode: int = 0,
+                           stderr: str = "", before_exit: str = "") -> None:
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            f"sys.stdout.write({stdout!r})\n"
+            f"sys.stderr.write({stderr!r})\n"
+            f"{before_exit}\n"
+            f"sys.exit({returncode})\n"
+        )
+        self.executable(self.bin_dir / "wt", script)
+
     def fast_forward(self, *, publish: bool = True) -> None:
         run(self.primary, "git", "merge", "--ff-only", "stale")
         if publish:
@@ -515,19 +544,352 @@ json.dump({"data": {"repository": aliases}}, sys.stdout)
             "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
         )
 
-    def test_branch_only_worktrunk_refusal_keeps_branch_and_unrelated_worktree(self) -> None:
+    def test_branch_only_unmerged_verdict_removes_verified_branch(self) -> None:
         stale_tip = oid(self.primary, "refs/heads/stale")
         run(self.primary, "git", "branch", "direct", stale_tip)
         self.publish_upstream("direct")
         self.record_merge("direct")
-        result = self.cleanup(self.primary)
-        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        result = self.sync()
+        self.assertFalse(self.branch_exists("direct"))
         self.assertEqual(oid(self.primary, "refs/remotes/origin/direct"), stale_tip)
         self.assert_stale_kept()
         self.assertIn(str(self.linked), self.registered_worktree_paths())
+        self.assertIn(
+            "git sync: cleanup: branches removed: 1; worktrees removed: 0; candidates kept: 0",
+            result.stdout,
+        )
+        self.assertIn("removed verified branch direct", result.stderr)
+        self.assertNotIn("wt remove -D", result.stdout + result.stderr)
+        self.assertNotIn("unmerged changes", result.stdout + result.stderr)
+        second = self.sync()
+        self.assertFalse(self.branch_exists("direct"))
+        self.assertEqual(oid(self.primary, "refs/remotes/origin/direct"), stale_tip)
+        self.assertNotIn("No worktree found for branch direct", second.stdout + second.stderr)
+        self.assertNotIn("removed verified branch direct", second.stdout + second.stderr)
+
+    def test_branch_only_five_verified_candidates_removed_without_force_advice(self) -> None:
+        names = [f"direct-{index}" for index in range(1, 6)]
+        stale_tip = self.create_branch_only_disagreement(names[0])
+        self.publish_upstream(names[0])
+        for name in names[1:]:
+            run(self.primary, "git", "branch", name, stale_tip)
+            self.publish_upstream(name)
+        self.write_records(*(self.merge_record(name) for name in names))
+        result = self.cleanup(self.primary)
+        for name in names:
+            self.assertFalse(self.branch_exists(name))
+            self.assertEqual(oid(self.primary, f"refs/remotes/origin/{name}"), stale_tip)
+        self.assert_stale_kept()
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 5; worktrees removed: 0; candidates kept: 0",
+        )
+        self.assertEqual(result.stderr.count("removed verified branch"), 5)
+        self.assertNotIn("wt remove -D", result.stdout + result.stderr)
+        self.assertNotIn("unmerged changes", result.stdout + result.stderr)
+
+    def test_branch_only_user_retention_keeps_original_tip(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.publish_upstream("direct")
+        self.record_merge("direct")
+        with self.user_config.open("a", encoding="utf-8") as handle:
+            handle.write("[remove]\ndelete-branch = false\n")
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertEqual(oid(self.primary, "refs/remotes/origin/direct"), stale_tip)
         self.assertEqual(
             result.stdout.strip(),
             "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+        self.assertNotIn("removed verified branch", result.stderr)
+
+    def test_branch_only_project_retention_keeps_original_tip(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.publish_upstream("direct")
+        self.record_merge("direct")
+        with self.user_config.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "[remove]\ndelete-branch = true\n"
+                '[projects."github.com/example/repo"]\nremove.delete-branch = false\n'
+            )
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertEqual(oid(self.primary, "refs/remotes/origin/direct"), stale_tip)
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+        self.assertNotIn("removed verified branch", result.stderr)
+
+    def test_branch_only_invocation_uses_json_without_overrides(self) -> None:
+        run(self.primary, "git", "branch", "direct", "master")
+        self.record_merge("direct")
+        args_file = self.root / "wt-args"
+        self.executable(
+            self.bin_dir / "wt",
+            '#!/bin/sh\nprintf "%s\\n" "$@" > "$WT_ARGS_FILE"\nexec "$REAL_WT" "$@"\n',
+        )
+        self.env["WT_ARGS_FILE"] = str(args_file)
+        self.env["REAL_WT"] = shutil.which("wt")
+        result = self.cleanup(self.primary)
+        self.assertFalse(self.branch_exists("direct"))
+        self.assertEqual(
+            args_file.read_text(encoding="utf-8").splitlines(),
+            ["remove", "--foreground", "--format=json", "--", "direct"],
+        )
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 1; worktrees removed: 0; candidates kept: 0",
+        )
+
+    def test_linked_invocation_omits_json_format(self) -> None:
+        self.fast_forward()
+        self.record_merge()
+        args_file = self.root / "wt-args"
+        self.executable(
+            self.bin_dir / "wt",
+            '#!/bin/sh\nprintf "%s\\n" "$@" > "$WT_ARGS_FILE"\nexec "$REAL_WT" "$@"\n',
+        )
+        self.env["WT_ARGS_FILE"] = str(args_file)
+        self.env["REAL_WT"] = shutil.which("wt")
+        self.cleanup(self.primary)
+        self.assert_stale_removed()
+        self.assertEqual(
+            args_file.read_text(encoding="utf-8").splitlines(),
+            ["remove", "--foreground", "--", str(self.linked)],
+        )
+
+    def test_linked_candidate_keeps_worktrunk_outcome_in_mixed_run(self) -> None:
+        stale_tip = oid(self.primary, "refs/heads/stale")
+        run(self.primary, "git", "branch", "direct", stale_tip)
+        self.write_records(self.merge_record("stale"), self.merge_record("direct"))
+        result = self.cleanup(self.primary)
+        self.assertFalse(self.linked.exists())
+        self.assertNotIn(str(self.linked), self.registered_worktree_paths())
+        self.assertTrue(self.branch_exists("stale"))
+        self.assertFalse(self.branch_exists("direct"))
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 1; worktrees removed: 1; candidates kept: 1",
+        )
+
+    def test_branch_only_fallback_requires_single_valid_matching_result(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        base = self.branch_only_result("direct")
+        cases = {
+            "malformed": "not json",
+            "empty": "[]",
+            "multiple": json.dumps([base, base]),
+            "mismatched": json.dumps([self.branch_only_result("other")]),
+            "worktree-kind": json.dumps([{**base, "kind": "worktree"}]),
+            "deleted-outcome": json.dumps([{**base, "branch_outcome": "deleted"}]),
+            "deferred-outcome": json.dumps([{**base, "branch_outcome": "deferred"}]),
+            "not-attempted-outcome": json.dumps([{**base, "branch_outcome": "not_attempted"}]),
+            "checked-out-outcome": json.dumps([{**base, "branch_outcome": "retained_checked_out"}]),
+            "raced-outcome": json.dumps([{**base, "branch_outcome": "retained_raced"}]),
+            "failed-outcome": json.dumps([{**base, "branch_outcome": "retained_failed"}]),
+            "reported-checkout": json.dumps([{**base, "branch_checked_out_at": str(self.linked)}]),
+            "pruned-entry": json.dumps([{**base, "pruned": True}]),
+            "extra-field": json.dumps([{**base, "branch_deleted": False}]),
+            "missing-field": json.dumps([
+                {key: value for key, value in base.items() if key != "detached_worktree"}
+            ]),
+            "wrong-detached-type": json.dumps([{**base, "detached_worktree": 1}]),
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                if self.branch_exists("direct"):
+                    run(self.primary, "git", "branch", "-D", "direct")
+                run(self.primary, "git", "branch", "direct", stale_tip)
+                self.record_merge("direct")
+                self.write_fake_wt_json(payload, stderr="wt diagnostic\n")
+                result = self.cleanup(self.primary)
+                self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+                self.assertEqual(
+                    result.stdout.strip(),
+                    "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+                )
+                self.assertIn("wt diagnostic", result.stderr)
+        with self.subTest(case="failed-command-valid-output"):
+            run(self.primary, "git", "branch", "-D", "direct")
+            run(self.primary, "git", "branch", "direct", stale_tip)
+            self.record_merge("direct")
+            self.write_fake_wt_json(json.dumps([base]), returncode=1, stderr="wt failed\n")
+            result = self.cleanup(self.primary)
+            self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+            self.assertEqual(
+                result.stdout.strip(),
+                "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+            )
+            self.assertIn("wt failed", result.stderr)
+
+    def test_branch_only_fallback_rechecks_new_checkout(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.record_merge("direct")
+        added = self.root / "added direct worktree"
+        self.env["FIXTURE_PRIMARY"] = str(self.primary)
+        self.env["FIXTURE_ADDED_TREE"] = str(added)
+        before_exit = (
+            "subprocess.run(('git', '-C', os.environ['FIXTURE_PRIMARY'], 'worktree', "
+            "'add', os.environ['FIXTURE_ADDED_TREE'], 'direct'), check=True)"
+        )
+        self.write_fake_wt_json(
+            json.dumps([self.branch_only_result("direct")]), before_exit=before_exit,
+        )
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertTrue(added.exists())
+        self.assertIn(str(added), self.registered_worktree_paths())
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_fallback_rechecks_reflog(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.record_merge("direct")
+        self.env["FIXTURE_PRIMARY"] = str(self.primary)
+        self.env["FIXTURE_TIP"] = stale_tip
+        before_exit = (
+            "subprocess.run(('git', '-C', os.environ['FIXTURE_PRIMARY'], 'branch', "
+            "'-D', 'direct'), check=True)\n"
+            "subprocess.run(('git', '-C', os.environ['FIXTURE_PRIMARY'], 'branch', "
+            "'direct', os.environ['FIXTURE_TIP']), "
+            "env={**os.environ, 'GIT_COMMITTER_DATE': '2020-01-03T00:00:00Z'}, check=True)"
+        )
+        self.write_fake_wt_json(
+            json.dumps([self.branch_only_result("direct")]), before_exit=before_exit,
+        )
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_fallback_rechecks_operation_holds_ref(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.record_merge("direct")
+        common = run(
+            self.primary, "git", "rev-parse", "--path-format=absolute", "--git-common-dir"
+        ).stdout.strip()
+        self.env["FIXTURE_COMMON"] = common
+        before_exit = (
+            "state = os.path.join(os.environ['FIXTURE_COMMON'], 'rebase-merge')\n"
+            "os.makedirs(state, exist_ok=True)\n"
+            "with open(os.path.join(state, 'head-name'), 'w', encoding='utf-8') as handle:\n"
+            "    handle.write('refs/heads/direct\\n')"
+        )
+        self.write_fake_wt_json(
+            json.dumps([self.branch_only_result("direct")]), before_exit=before_exit,
+        )
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_fallback_rechecks_changed_tip(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.record_merge("direct")
+        self.env["FIXTURE_PRIMARY"] = str(self.primary)
+        self.env["FIXTURE_TIP"] = stale_tip
+        before_exit = (
+            "tree = subprocess.check_output(('git', '-C', os.environ['FIXTURE_PRIMARY'], "
+            "'rev-parse', 'refs/heads/direct^{tree}'), text=True).strip()\n"
+            "new_tip = subprocess.check_output(('git', '-C', os.environ['FIXTURE_PRIMARY'], "
+            "'commit-tree', tree, '-p', os.environ['FIXTURE_TIP'], '-m', 'raced'), "
+            "text=True).strip()\n"
+            "subprocess.run(('git', '-C', os.environ['FIXTURE_PRIMARY'], 'update-ref', "
+            "'refs/heads/direct', new_tip), check=True)"
+        )
+        self.write_fake_wt_json(
+            json.dumps([self.branch_only_result("direct")]), before_exit=before_exit,
+        )
+        result = self.cleanup(self.primary)
+        new_tip = oid(self.primary, "refs/heads/direct")
+        self.assertNotEqual(new_tip, stale_tip)
+        self.assertEqual(oid(self.primary, "refs/heads/direct^"), stale_tip)
+        self.assertEqual(run(self.primary, "git", "show", "-s", "--format=%s", new_tip).stdout.strip(),
+                         "raced")
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_conditional_delete_preserves_raced_tip(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        self.record_merge("direct")
+        marker = self.root / "update-ref-attempts"
+        self.env["FIXTURE_PRIMARY"] = str(self.primary)
+        self.env["OLD_TIP"] = stale_tip
+        self.env["RACE_MARKER"] = str(marker)
+        self.env["REAL_GIT"] = shutil.which("git")
+        script = r'''#!/usr/bin/env python3
+import os, subprocess, sys
+real = os.environ["REAL_GIT"]
+args = sys.argv[1:]
+expected = ["update-ref", "--no-deref", "-d", "refs/heads/direct", os.environ["OLD_TIP"]]
+if args == expected:
+    marker = os.environ["RACE_MARKER"]
+    attempts = 0
+    if os.path.exists(marker):
+        with open(marker, encoding="utf-8") as handle:
+            attempts = sum(1 for _ in handle)
+    with open(marker, "a", encoding="utf-8") as handle:
+        handle.write("attempt\n")
+    if attempts == 0:
+        tree = subprocess.check_output(
+            [real, "-C", os.environ["FIXTURE_PRIMARY"], "rev-parse", "refs/heads/direct^{tree}"],
+            text=True,
+        ).strip()
+        new_tip = subprocess.check_output(
+            [real, "-C", os.environ["FIXTURE_PRIMARY"], "commit-tree", tree,
+             "-p", os.environ["OLD_TIP"], "-m", "raced"],
+            text=True,
+        ).strip()
+        subprocess.run(
+            [real, "-C", os.environ["FIXTURE_PRIMARY"], "update-ref", "refs/heads/direct", new_tip],
+            check=True,
+        )
+os.execv(real, [real, *args])
+'''
+        self.executable(self.bin_dir / "git", script)
+        result = self.cleanup(self.primary)
+        new_tip = oid(self.primary, "refs/heads/direct")
+        self.assertNotEqual(new_tip, stale_tip)
+        self.assertEqual(oid(self.primary, "refs/heads/direct^"), stale_tip)
+        self.assertEqual(run(self.primary, "git", "show", "-s", "--format=%s", new_tip).stdout.strip(),
+                         "raced")
+        self.assertEqual(marker.read_text(encoding="utf-8").count("attempt"), 1)
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_bad_result_does_not_stop_independent_cleanup(self) -> None:
+        stale_tip = self.create_branch_only_disagreement()
+        run(self.primary, "git", "branch", "direct-other", stale_tip)
+        self.write_records(self.merge_record("direct"), self.merge_record("direct-other"))
+        other_result = json.dumps([self.branch_only_result("direct-other")])
+        self.executable(
+            self.bin_dir / "wt",
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "target = sys.argv[-1]\n"
+            "if target == 'direct':\n"
+            "    sys.stdout.write('not json')\n"
+            "else:\n"
+            f"    sys.stdout.write({other_result!r})\n"
+            "sys.exit(0)\n",
+        )
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertFalse(self.branch_exists("direct-other"))
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 1; worktrees removed: 0; candidates kept: 1",
         )
 
     def test_branch_only_selector_matching_worktree_path_is_skipped(self) -> None:

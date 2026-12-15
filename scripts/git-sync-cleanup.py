@@ -18,6 +18,10 @@ PAGE_SIZE = 100
 MAX_PAGES_PER_BRANCH = 10
 MAX_REMOTE_REQUESTS_PER_BRANCH = 10
 REMOTE_COMPARE_TIMEOUT = 15
+BRANCH_ONLY_RESULT_FIELDS = frozenset((
+    "kind", "branch", "pruned", "branch_outcome",
+    "branch_checked_out_at", "detached_worktree",
+))
 GITHUB_URL = re.compile(
     r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
     r"([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?"
@@ -424,6 +428,64 @@ def branch_selector_is_unambiguous(target, records):
         return False
 
 
+def branch_only_result_authorizes_fallback(stdout, branch):
+    try:
+        records = json.loads(stdout)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(records, list) or len(records) != 1:
+        return False
+    record = records[0]
+    if not isinstance(record, dict) or set(record) != BRANCH_ONLY_RESULT_FIELDS:
+        return False
+    detached = record["detached_worktree"]
+    return (
+        record["kind"] == "branch_only"
+        and record["branch"] == branch
+        and type(record["pruned"]) is bool
+        and record["pruned"] is False
+        and record["branch_outcome"] == "retained_unmerged"
+        and record["branch_checked_out_at"] is None
+        and (detached is None or (isinstance(detached, str) and bool(detached)))
+    )
+
+
+def local_ref_absent(ref):
+    try:
+        remaining_ref = git("for-each-ref", "--format=%(refname)", "--", ref)
+    except OSError:
+        return False
+    return (remaining_ref.returncode == 0 and not remaining_ref.stderr
+            and not remaining_ref.stdout)
+
+
+def delete_verified_branch_only(common, ref, tip, observed_time, target):
+    try:
+        records = worktrees()
+        if (associated_tree(records, ref, tip) is not None
+                or not branch_selector_is_unambiguous(target, records)
+                or operation_holds_ref(common, ref)
+                or not same_incarnation(ref, tip, observed_time)):
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    try:
+        deletion = git("update-ref", "--no-deref", "-d", ref, tip)
+    except OSError:
+        return False
+    return deletion.returncode == 0 and local_ref_absent(ref)
+
+
+def relay_diagnostic(data):
+    if not data:
+        return
+    try:
+        sys.stderr.buffer.write(data)
+        sys.stderr.buffer.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def remove_branch(common, ref, tip, observed_time):
     try:
         tree = associated_tree(worktrees(), ref, tip)
@@ -452,8 +514,15 @@ def remove_branch(common, ref, tip, observed_time):
             return False, False
     except (OSError, RuntimeError, ValueError):
         return False, False
+    result = None
     try:
-        subprocess.run(("wt", "remove", "--foreground", "--", target))
+        if tree is None:
+            result = subprocess.run(
+                ("wt", "remove", "--foreground", "--format=json", "--", target),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        else:
+            subprocess.run(("wt", "remove", "--foreground", "--", target))
     except OSError:
         return False, False
     worktree_removed = False
@@ -465,14 +534,23 @@ def remove_branch(common, ref, tip, observed_time):
         if remaining is not None and all(
                 record.get(b"worktree") != raw_path for record in remaining):
             worktree_removed = True
-    branch_removed = False
-    try:
-        remaining_ref = git("for-each-ref", "--format=%(refname)", "--", ref)
-    except OSError:
-        remaining_ref = None
-    if (remaining_ref is not None and remaining_ref.returncode == 0
-            and not remaining_ref.stderr and not remaining_ref.stdout):
-        branch_removed = True
+    fallback_authorized = False
+    if tree is None:
+        fallback_authorized = (
+            result.returncode == 0
+            and branch_only_result_authorizes_fallback(result.stdout, target)
+        )
+        if fallback_authorized:
+            delete_verified_branch_only(common, ref, tip, observed_time, target)
+    branch_removed = local_ref_absent(ref)
+    if tree is None:
+        if fallback_authorized and branch_removed:
+            try:
+                print(f"git sync: cleanup: removed verified branch {target}", file=sys.stderr)
+            except (OSError, ValueError):
+                pass
+        else:
+            relay_diagnostic(result.stderr)
     return branch_removed, worktree_removed
 
 
