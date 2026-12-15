@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/jmcvetta/projected-releases-action/compare/v0.7.1...v0.8.0) (2026-12-15)
+
+
+### Features
+
+* **infra:** configure shared release App 4861873 ([#102](https://github.com/jmcvetta/projected-releases-action/issues/102)) ([ad750b5](https://github.com/jmcvetta/projected-releases-action/commit/ad750b5aa45e5e9cc2d8be51fa72702e1b0ee6f4))
+* prune merged branches during wt sync ([#133](https://github.com/jmcvetta/projected-releases-action/issues/133)) ([75b766d](https://github.com/jmcvetta/projected-releases-action/commit/75b766d0bc5ce62d5d84d18a8704b73b077841e8))
+
+
+### Bug Fixes
+
+* **git-sync:** match Daily Driver wt sync ([#157](https://github.com/jmcvetta/projected-releases-action/issues/157)) ([a2c7454](https://github.com/jmcvetta/projected-releases-action/commit/a2c7454bc463b3ddf15c465130e4bd4b4acad66c))
+
 ## [0.7.1](https://github.com/jmcvetta/release-please-projected-releases-action/compare/v0.7.0...v0.7.1) (2026-09-09)
 
 
