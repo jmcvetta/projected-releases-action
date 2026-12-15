@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -55,22 +56,89 @@ class SyncTest(unittest.TestCase):
         self.bin_dir.mkdir()
         config = self.root / "user.toml"
         config.write_text("skip-shell-integration-prompt = true\n", encoding="utf-8")
+        self.user_config = config
         system = self.root / "system.toml"
         system.touch()
         self.records = self.root / "merged.json"
+        self.requests_file = self.root / "requests.json"
+        self.rest_requests_file = self.root / "rest-requests.json"
+        self.rest_requests_file.write_text("[]", encoding="utf-8")
         self.write_records()
         self.executable(
             self.bin_dir / "gh",
-            '#!/bin/sh\n'
-            '[ "$GH_HOST" = github.com ] && '
-            '[ "$*" = "pr list --repo example/repo --state merged --base master --limit 1000 '
-            '--json headRefName,headRefOid,isCrossRepository,mergeCommit,baseRefName,mergedAt" ] || exit 2\n'
-            '[ "$GH_FIXTURE_FAIL" != 1 ] || { echo "private lookup error" >&2; exit 1; }\n'
-            'cat "$GH_FIXTURE"\n',
+            '''#!/usr/bin/env python3
+import json, os, sys
+if os.environ.get("GH_HOST") != "github.com":
+    sys.exit(2)
+args = sys.argv[1:]
+fixture = json.load(open(os.environ["GH_FIXTURE"]))
+if args[:2] == ["api", "--method"] and len(args) == 4 and args[2] == "GET":
+    endpoint = args[3]
+    history_path = os.environ["GH_REST_REQUESTS"]
+    history = json.load(open(history_path))
+    history.append({"method": "GET", "endpoint": endpoint})
+    json.dump(history, open(history_path, "w"))
+    scenario = fixture.get("rest", {}).get(endpoint, {})
+    if scenario.get("transport_failure"):
+        print("private comparison failure", file=sys.stderr)
+        sys.exit(1)
+    if "raw" in scenario:
+        sys.stdout.write(scenario["raw"])
+        sys.exit(0)
+    if "payload" in scenario:
+        print(json.dumps(scenario["payload"]))
+        sys.exit(0)
+    sys.exit(1)
+if args[:2] != ["api", "graphql"]:
+    sys.exit(2)
+args = args[2:]
+variables = {}
+while args:
+    flag, value, *args = args
+    if flag != "-f" or "=" not in value:
+        sys.exit(2)
+    key, item = value.split("=", 1)
+    variables[key] = item
+history_path = os.environ["GH_REQUESTS"]
+history = json.load(open(history_path))
+history.append({"query": variables.get("query"),
+                "variables": {k: v for k, v in variables.items() if k != "query"}})
+json.dump(history, open(history_path, "w"))
+index = len(history) - 1
+if os.environ.get("GH_FIXTURE_FAIL") == "1":
+    print("private lookup error", file=sys.stderr)
+    sys.exit(1)
+responses = fixture.get("responses", [])
+scenario = responses[index] if index < len(responses) else {}
+if scenario.get("transport_failure"):
+    print("private fixture failure", file=sys.stderr)
+    sys.exit(1)
+if "payload" in scenario:
+    print(json.dumps(scenario["payload"]))
+    sys.exit(0)
+aliases = {}
+for alias in __import__("re").findall(r"(b[0-9]+): pullRequests", variables["query"]):
+    page = scenario.get("pages", {}).get(alias, {})
+    branch = variables.get("branch" + alias[1:])
+    nodes = page.get(
+        "nodes",
+        [r for r in fixture.get("records", [])
+         if not isinstance(r, dict) or r.get("headRefName") == branch],
+    )
+    aliases[alias] = {
+        "nodes": nodes,
+        "pageInfo": {
+            "hasNextPage": page.get("hasNextPage", False),
+            "endCursor": page.get("endCursor"),
+        },
+    }
+json.dump({"data": {"repository": aliases}}, sys.stdout)
+''',
         )
         self.env = dict(FIXTURE_ENV, PATH=f"{self.bin_dir}{os.pathsep}{FIXTURE_ENV['PATH']}",
                         WORKTRUNK_CONFIG_PATH=str(config), WORKTRUNK_SYSTEM_CONFIG_PATH=str(system),
-                        GH_HOST="example.invalid", GH_FIXTURE=str(self.records))
+                        GH_HOST="github.com", GH_FIXTURE=str(self.records), GH_REQUESTS=str(self.requests_file),
+                        GH_REST_REQUESTS=str(self.rest_requests_file))
 
         run(self.root, "git", "init", "--template=", "--bare", "--initial-branch=master", str(self.remote))
         run(self.root, "git", "init", "--template=", "--initial-branch=master", str(self.primary))
@@ -133,13 +201,85 @@ class SyncTest(unittest.TestCase):
     def record_merge(self, branch: str = "stale", **overrides: object) -> None:
         self.write_records(self.merge_record(branch, **overrides))
 
+    def write_fixture(self, *, records: object = (), responses: object = (),
+                      rest: dict[str, object] | None = None) -> None:
+        payload = {"records": list(records), "responses": list(responses), "rest": rest or {}}
+        self.records.write_text(json.dumps(payload), encoding="utf-8")
+        self.requests_file.write_text("[]", encoding="utf-8")
+        self.rest_requests_file.write_text("[]", encoding="utf-8")
+
     def write_records(self, *records: object) -> None:
-        self.records.write_text(json.dumps(records), encoding="utf-8")
+        self.write_fixture(records=records)
+
+    def write_responses(self, *responses: object) -> None:
+        self.write_fixture(responses=responses)
+
+    def requests(self) -> list[dict[str, object]]:
+        return json.loads(self.requests_file.read_text(encoding="utf-8"))
+
+    def rest_requests(self) -> list[dict[str, object]]:
+        return json.loads(self.rest_requests_file.read_text(encoding="utf-8"))
+
+    def page(self, **aliases: object) -> dict[str, object]:
+        return {"pages": aliases}
 
     def add_caller(self) -> Path:
         caller = self.root / "caller worktree"
         run(self.primary, "git", "worktree", "add", "-b", "caller", str(caller), "master")
         return caller
+
+    def set_pre_remove_hook(self, command: str) -> None:
+        self.user_config.write_text(
+            "skip-shell-integration-prompt = true\n"
+            f"[pre-remove]\nprobe = {json.dumps(command)}\n",
+            encoding="utf-8",
+        )
+
+    def registered_worktree_paths(self) -> list[str]:
+        output = run(self.primary, "git", "worktree", "list", "--porcelain").stdout
+        return [line.removeprefix("worktree ") for line in output.splitlines()
+                if line.startswith("worktree ")]
+
+    def add_ignored_file(self, name: str = "irreplaceable.txt") -> Path:
+        raw = Path(run(self.linked, "git", "rev-parse", "--git-path", "info/exclude").stdout.strip())
+        exclude = raw if raw.is_absolute() else self.linked / raw
+        exclude.parent.mkdir(exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write(name + "\n")
+        artifact = self.linked / name
+        artifact.write_text("raw run data\n", encoding="utf-8")
+        return artifact
+
+    def commit_above_stale(self) -> str:
+        worktree = self.root / "pr worktree"
+        run(self.primary, "git", "worktree", "add", "-b", "pr", str(worktree), "stale")
+        (worktree / "pr.txt").write_text("pr change\n", encoding="utf-8")
+        run(worktree, "git", "add", "pr.txt")
+        run(worktree, "git", "commit", "-m", "pr change")
+        head = oid(worktree, "HEAD")
+        run(self.primary, "git", "worktree", "remove", "--", str(worktree))
+        return head
+
+    def create_merged_pr_above_stale(self) -> str:
+        head = self.commit_above_stale()
+        run(self.primary, "git", "merge", "--squash", "pr")
+        run(self.primary, "git", "commit", "-m", "integrate pr by squash")
+        run(self.primary, "git", "push", "origin", "master")
+        run(self.primary, "git", "tag", "pr-head", "pr")
+        run(self.primary, "git", "branch", "-D", "pr")
+        return head
+
+    def add_divergent_head(self) -> str:
+        worktree = self.root / "other worktree"
+        run(self.primary, "git", "worktree", "add", "-b", "other", str(worktree), "stale^")
+        (worktree / "other.txt").write_text("other change\n", encoding="utf-8")
+        run(worktree, "git", "add", "other.txt")
+        run(worktree, "git", "commit", "-m", "other change")
+        head = oid(worktree, "HEAD")
+        run(self.primary, "git", "worktree", "remove", "--", str(worktree))
+        run(self.primary, "git", "tag", "other-head", "other")
+        run(self.primary, "git", "branch", "-D", "other")
+        return head
 
     def publish_master_update(self) -> None:
         upstream = self.root / "upstream"
@@ -199,14 +339,19 @@ class SyncTest(unittest.TestCase):
         self.sync()
         self.assert_stale_removed()
         self.assertTrue(self.remote_branch_exists("stale"))
+        self.assertEqual(self.rest_requests(), [])
 
     def test_proven_branch_only_ref_removed_without_removing_upstream(self) -> None:
         run(self.primary, "git", "branch", "direct", "master")
         self.publish_upstream("direct")
         self.record_merge("direct")
-        self.sync()
+        result = self.sync()
         self.assertFalse(self.branch_exists("direct"))
         self.assertTrue(self.remote_branch_exists("direct"))
+        self.assertIn(
+            "git sync: cleanup: branches removed: 1; worktrees removed: 0; candidates kept: 0",
+            result.stdout,
+        )
 
     def test_merged_branch_without_a_pr_record_is_kept(self) -> None:
         self.fast_forward()
@@ -236,27 +381,279 @@ class SyncTest(unittest.TestCase):
         run(self.linked, "git", "commit", "--allow-empty", "-m", "later work")
         self.sync()
         self.assert_stale_kept()
+        self.assertEqual(self.rest_requests(), [])
 
-    def test_expected_old_tip_keeps_branch_advanced_at_deletion(self) -> None:
+    def test_moved_tip_after_planning_keeps_branch_when_worktree_removed(self) -> None:
         self.fast_forward()
         self.record_merge()
-        run(self.primary, "git", "worktree", "remove", "--", str(self.linked))
-        before = oid(self.primary, "refs/heads/stale")
-        after = oid(self.primary, "refs/heads/stale^")
-        self.assertNotEqual(before, after)
-        self.executable(
-            self.bin_dir / "git",
-            '#!/bin/sh\n'
-            'if [ "$1" = update-ref ] && [ "$2" = --no-deref ] && '
-            '[ "$3" = -d ] && [ "$4" = refs/heads/stale ]; then\n'
-            '  "$REAL_GIT" update-ref "$4" "$NEW_TIP" "$5" || exit 1\n'
-            'fi\n'
-            'exec "$REAL_GIT" "$@"\n',
+        old_tip = oid(self.primary, "refs/heads/stale")
+        self.set_pre_remove_hook(
+            "printf raced > raced.txt && git add raced.txt && git commit -m raced"
         )
-        self.env.update(REAL_GIT=shutil.which("git"), NEW_TIP=after)
         result = self.sync()
-        self.assertEqual(oid(self.primary, "refs/heads/stale"), after)
-        self.assertIn("could not remove branch stale", result.stderr)
+        new_tip = oid(self.primary, "refs/heads/stale")
+        self.assertNotEqual(new_tip, old_tip)
+        self.assertEqual(oid(self.primary, "refs/heads/stale^"), old_tip)
+        self.assertEqual(
+            run(self.primary, "git", "show", "refs/heads/stale:raced.txt").stdout,
+            "raced",
+        )
+        self.assertFalse(self.linked.exists())
+        self.assertNotIn(str(self.linked), self.registered_worktree_paths())
+        self.assertIn(
+            "git sync: cleanup: branches removed: 0; worktrees removed: 1; candidates kept: 1",
+            result.stdout,
+        )
+
+    def test_configured_removal_retention_keeps_branch_after_worktree_removal(self) -> None:
+        self.fast_forward()
+        self.record_merge()
+        original_tip = oid(self.primary, "refs/heads/stale")
+        with self.user_config.open("a", encoding="utf-8") as handle:
+            handle.write("[remove]\ndelete-branch = false\n")
+        result = self.sync()
+        self.assertEqual(oid(self.primary, "refs/heads/stale"), original_tip)
+        self.assertFalse(self.linked.exists())
+        self.assertNotIn(str(self.linked), self.registered_worktree_paths())
+        self.assertIn(
+            "git sync: cleanup: branches removed: 0; worktrees removed: 1; candidates kept: 1",
+            result.stdout,
+        )
+
+    def test_cleanup_reports_no_eligible_branches_without_a_lookup(self) -> None:
+        run(self.primary, "git", "worktree", "remove", "--", str(self.linked))
+        run(self.primary, "git", "branch", "-D", "stale")
+        result = self.cleanup(self.primary)
+        self.assertEqual(result.stdout.strip(), "git sync: cleanup: no eligible local branches")
+        self.assertEqual(self.requests(), [])
+
+    def test_cleanup_reports_checked_branches_without_proof(self) -> None:
+        result = self.cleanup(self.primary)
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: no usable merge proof; branches removed: 0; worktrees removed: 0")
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_cleanup_reports_protected_candidate(self) -> None:
+        self.fast_forward()
+        self.record_merge()
+        (self.linked / "user-data.txt").write_text("keep\n", encoding="utf-8")
+        result = self.cleanup(self.primary)
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1")
+        self.assert_stale_kept()
+
+    def test_cleanup_reports_successful_removal_counts(self) -> None:
+        self.fast_forward()
+        self.record_merge()
+        result = self.cleanup(self.primary)
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: branches removed: 1; worktrees removed: 1; candidates kept: 0")
+        self.assert_stale_removed()
+
+    def test_pre_remove_hook_runs_in_verified_worktree(self) -> None:
+        self.fast_forward()
+        self.record_merge()
+        events = self.root / "pre-remove-events"
+        self.set_pre_remove_hook(f"pwd >> {shlex.quote(str(events))}")
+        self.sync()
+        self.assertEqual(events.read_text(encoding="utf-8"), f"{self.linked}\n")
+        self.assert_stale_removed()
+
+    def test_failing_pre_remove_hook_keeps_target_and_continues(self) -> None:
+        second = self.root / "second worktree"
+        run(self.primary, "git", "worktree", "add", "-b", "second", str(second), "master")
+        self.fast_forward()
+        self.write_records(self.merge_record("stale"), self.merge_record("second"))
+        events = self.root / "pre-remove-events"
+        self.set_pre_remove_hook(
+            f'[ "$PWD" != {shlex.quote(str(self.linked))} ] '
+            f'&& pwd >> {shlex.quote(str(events))}'
+        )
+        result = self.sync()
+        self.assert_stale_kept()
+        self.assertIn(str(self.linked), self.registered_worktree_paths())
+        self.assertFalse(second.exists())
+        self.assertFalse(self.branch_exists("second"))
+        self.assertNotIn(str(second), self.registered_worktree_paths())
+        self.assertEqual(events.read_text(encoding="utf-8"), f"{second}\n")
+        self.assertIn(
+            "git sync: cleanup: branches removed: 1; worktrees removed: 1; candidates kept: 1",
+            result.stdout,
+        )
+
+    def test_successful_removal_leaving_worktree_registered_keeps_branch(self) -> None:
+        self.fast_forward()
+        self.record_merge()
+        self.executable(
+            self.bin_dir / "wt",
+            '#!/bin/sh\n'
+            'if [ "$1" = remove ]; then\n'
+            '  exit 0\n'
+            'fi\n'
+            'exec "$REAL_WT" "$@"\n',
+        )
+        self.env["REAL_WT"] = shutil.which("wt")
+        result = self.sync()
+        self.assert_stale_kept()
+        self.assertIn(str(self.linked), self.registered_worktree_paths())
+        self.assertIn(
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+            result.stdout,
+        )
+
+    def test_branch_only_worktrunk_failure_keeps_local_and_upstream_refs(self) -> None:
+        run(self.primary, "git", "branch", "direct", "master")
+        self.publish_upstream("direct")
+        self.record_merge("direct")
+        original_tip = oid(self.primary, "refs/heads/direct")
+        self.executable(self.bin_dir / "wt", "#!/bin/sh\nexit 1\n")
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), original_tip)
+        self.assertEqual(oid(self.primary, "refs/remotes/origin/direct"), original_tip)
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_worktrunk_refusal_keeps_branch_and_unrelated_worktree(self) -> None:
+        stale_tip = oid(self.primary, "refs/heads/stale")
+        run(self.primary, "git", "branch", "direct", stale_tip)
+        self.publish_upstream("direct")
+        self.record_merge("direct")
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), stale_tip)
+        self.assertEqual(oid(self.primary, "refs/remotes/origin/direct"), stale_tip)
+        self.assert_stale_kept()
+        self.assertIn(str(self.linked), self.registered_worktree_paths())
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_branch_only_selector_matching_worktree_path_is_skipped(self) -> None:
+        run(self.primary, "git", "branch", "direct", "master")
+        self.record_merge("direct")
+        original_tip = oid(self.primary, "refs/heads/direct")
+        (self.primary / "direct").symlink_to(self.linked)
+        result = self.cleanup(self.primary)
+        self.assertEqual(oid(self.primary, "refs/heads/direct"), original_tip)
+        self.assert_stale_kept()
+        self.assertIn(str(self.linked), self.registered_worktree_paths())
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 0; worktrees removed: 0; candidates kept: 1",
+        )
+
+    def test_unambiguous_slash_branch_only_ref_is_removed(self) -> None:
+        run(self.primary, "git", "branch", "feature/slash", "master")
+        self.record_merge("feature/slash")
+        result = self.cleanup(self.primary)
+        self.assertFalse(self.branch_exists("feature/slash"))
+        self.assertEqual(
+            result.stdout.strip(),
+            "git sync: cleanup: branches removed: 1; worktrees removed: 0; candidates kept: 0",
+        )
+
+    def test_branch_lookup_is_batched_and_pages_only_unresolved_aliases(self) -> None:
+        self.fast_forward()
+        for branch in ("a-wrong", "b-proof", "c-empty"):
+            run(self.primary, "git", "branch", branch, "master")
+        a_tip = oid(self.primary, "refs/heads/a-wrong")
+        b_record = self.merge_record("b-proof", headRefOid=oid(self.primary, "master"))
+        a_record = self.merge_record("a-wrong", headRefOid=a_tip)
+        wrong_tip = oid(self.primary, "master^")
+        self.assertNotEqual(wrong_tip, a_tip)
+        wrong = {**a_record, "headRefOid": wrong_tip}
+        self.write_responses(
+            self.page(b0={"nodes": [wrong], "hasNextPage": True, "endCursor": "cursor-a"},
+                      b1={"nodes": [b_record], "hasNextPage": False, "endCursor": None},
+                      b2={"nodes": [], "hasNextPage": False, "endCursor": None}),
+            self.page(b0={"nodes": [a_record], "hasNextPage": False, "endCursor": None}),
+        )
+        self.cleanup(self.primary)
+        requests = self.requests()
+        self.assertEqual(len(requests), 2)
+        first = requests[0]["variables"]
+        second = requests[1]["variables"]
+        self.assertEqual([first[f"branch{i}"] for i in range(3)], ["a-wrong", "b-proof", "c-empty"])
+        self.assertEqual(second["branch0"], "a-wrong")
+        self.assertEqual(second["cursor0"], "cursor-a")
+        self.assertNotIn("branch1", second)
+        self.assertNotIn("branch2", second)
+        self.assertNotIn("cursor1", second)
+        self.assertIn("b0: pullRequests", requests[0]["query"])
+        self.assertIn("headRefName: $branch0", requests[0]["query"])
+        self.assertEqual(self.rest_requests(), [])
+
+    def test_twenty_one_refs_use_two_fixed_size_batches(self) -> None:
+        run(self.primary, "git", "worktree", "remove", "--", str(self.linked))
+        run(self.primary, "git", "branch", "-D", "stale")
+        branches = [f"branch-{index:02d}" for index in range(20)] + ["feature/slash"]
+        for branch in branches:
+            run(self.primary, "git", "branch", branch, "master")
+        self.cleanup(self.primary)
+        requests = self.requests()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len([key for key in requests[0]["variables"] if key.startswith("branch")]), 20)
+        self.assertEqual(len([key for key in requests[1]["variables"] if key.startswith("branch")]), 1)
+        all_values = [value for request in requests for value in request["variables"].values()]
+        self.assertIn("feature/slash", all_values)
+        self.assertNotIn("--paginate", requests[0]["query"])
+
+    def test_page_limit_reports_incomplete_without_an_eleventh_request(self) -> None:
+        self.write_responses(*[
+            self.page(b0={"nodes": [], "hasNextPage": True, "endCursor": f"cursor-{index}"})
+            for index in range(10)
+        ])
+        result = self.cleanup(self.primary)
+        self.assertEqual(len(self.requests()), 10)
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: no usable merge proof; branches removed: 0; "
+                         "worktrees removed: 0; lookup incomplete")
+        self.assert_stale_kept()
+
+    def test_unrepresentable_branch_name_makes_lookup_incomplete(self) -> None:
+        run(self.primary, "git", "worktree", "remove", "--", str(self.linked))
+        run(self.primary, "git", "branch", "-D", "stale")
+        raw_ref = b"refs/heads/invalid-\xff"
+        tip = oid(self.primary, "refs/heads/master").encode("ascii")
+        subprocess.run([b"git", b"update-ref", raw_ref, tip], cwd=self.primary, env=FIXTURE_ENV, check=True)
+        result = self.cleanup(self.primary)
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: no usable merge proof; branches removed: 0; "
+                         "worktrees removed: 0; lookup incomplete")
+        self.assertEqual(subprocess.run([b"git", b"show-ref", b"--verify", raw_ref],
+                                        cwd=self.primary, env=FIXTURE_ENV,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode, 0)
+
+    def test_graphql_partial_errors_fail_closed_and_sanitize_output(self) -> None:
+        self.fast_forward()
+        valid = self.merge_record()
+        response = {"data": {"repository": {"b0": {"nodes": [valid], "pageInfo": {"hasNextPage": False, "endCursor": None}}}},
+                    "errors": [{"message": "private detail"}]}
+        self.write_responses({"payload": response})
+        result = self.cleanup(self.primary)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("cleanup skipped"), 1)
+        self.assertNotIn("private detail", result.stderr)
+        self.assert_stale_kept()
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_missing_and_repeated_cursors_fail_without_followup_request(self) -> None:
+        for cursor in (None, "repeat"):
+            with self.subTest(cursor=cursor):
+                self.fast_forward()
+                self.write_responses(
+                    self.page(b0={"nodes": [], "hasNextPage": True, "endCursor": cursor}),
+                    self.page(b0={"nodes": [], "hasNextPage": True, "endCursor": "repeat"}),
+                )
+                result = self.cleanup(self.primary)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.count("cleanup skipped"), 1)
+                self.assertEqual(len(self.requests()), 1 if cursor is None else 2)
+                self.assert_stale_kept()
+                self.write_records()
 
     def test_wrong_base_and_fork_are_not_proof(self) -> None:
         self.fast_forward()
@@ -326,6 +723,18 @@ class SyncTest(unittest.TestCase):
         self.sync()
         self.assert_stale_kept()
 
+    def test_recreated_older_tip_is_not_the_merged_incarnation(self) -> None:
+        head = self.create_merged_pr_above_stale()
+        self.record_merge(headRefOid=head)
+        old_tip = oid(self.linked, "HEAD")
+        run(self.primary, "git", "worktree", "remove", "--", str(self.linked))
+        run(self.primary, "git", "branch", "-D", "stale")
+        run(self.primary, "git", "worktree", "add", "-b", "stale", str(self.linked), old_tip,
+            env=dict(FIXTURE_ENV, GIT_COMMITTER_DATE="2020-01-03T00:00:00Z"))
+        result = self.sync()
+        self.assert_stale_kept()
+        self.assertIn("candidates kept: 1", result.stdout)
+
     def test_exact_merge_second_is_not_old_enough(self) -> None:
         self.fast_forward()
         self.record_merge(mergedAt=REFLOG_DATE)
@@ -363,18 +772,225 @@ class SyncTest(unittest.TestCase):
                 self.assertEqual(tracked.read_text(encoding="utf-8"), "local change\n")
                 self.assert_stale_kept()
 
-    def test_ignored_data_is_kept(self) -> None:
-        exclude = Path(run(self.linked, "git", "rev-parse", "--git-path", "info/exclude").stdout.strip())
-        exclude.parent.mkdir(exist_ok=True)
-        exclude.write_text("irreplaceable.txt\n", encoding="utf-8")
-        artifact = self.linked / "irreplaceable.txt"
-        artifact.write_text("raw run data\n", encoding="utf-8")
+    def test_local_ancestry_proof_removes_stale_tip(self) -> None:
+        head = self.create_merged_pr_above_stale()
+        self.record_merge(headRefOid=head)
+        result = self.cleanup(self.primary)
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: branches removed: 1; worktrees removed: 1; candidates kept: 0")
+        self.assert_stale_removed()
+        self.assertEqual(self.rest_requests(), [])
+
+    def test_local_ahead_and_divergent_tips_need_no_rest(self) -> None:
+        self.fast_forward()
+        self.record_merge(headRefOid=oid(self.primary, "refs/heads/stale^"))
+        result = self.cleanup(self.primary)
+        self.assert_stale_kept()
+        self.assertEqual(self.rest_requests(), [])
+        self.assertNotIn("lookup incomplete", result.stdout)
+        divergent = self.add_divergent_head()
+        self.record_merge(headRefOid=divergent)
+        result = self.cleanup(self.primary)
+        self.assert_stale_kept()
+        self.assertEqual(self.rest_requests(), [])
+        self.assertNotIn("lookup incomplete", result.stdout)
+
+    def test_missing_head_uses_compare_api(self) -> None:
+        self.fast_forward()
+        local_tip = oid(self.primary, "refs/heads/stale")
+        missing_head = "f" * 40
+        self.assertNotEqual(
+            run(self.primary, "git", "cat-file", "-e", missing_head, check=False).returncode, 0
+        )
+        endpoint = f"repos/example/repo/compare/{local_tip}...{missing_head}?per_page=1"
+        payload = {
+            "status": "ahead", "ahead_by": 1, "behind_by": 0,
+            "base_commit": {"sha": local_tip},
+            "merge_base_commit": {"sha": local_tip},
+            "files": [{"filename": "ignored.txt"}],
+            "commits": [{"sha": missing_head}],
+        }
+        self.write_fixture(records=[self.merge_record(headRefOid=missing_head)],
+                           rest={endpoint: {"payload": payload}})
+        result = self.cleanup(self.primary)
+        self.assert_stale_removed()
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: branches removed: 1; worktrees removed: 1; candidates kept: 0")
+        self.assertEqual(self.rest_requests(), [{"method": "GET", "endpoint": endpoint}])
+
+    def test_shallow_boundary_uses_compare_api(self) -> None:
+        self.fast_forward()
+        head = self.commit_above_stale()
+        run(self.primary, "git", "tag", "pr-head", "pr")
+        run(self.primary, "git", "branch", "-D", "pr")
+        git_dir = Path(run(self.primary, "git", "rev-parse", "--git-dir").stdout.strip())
+        shallow = git_dir if git_dir.is_absolute() else self.primary / git_dir
+        (shallow / "shallow").write_text(head + "\n", encoding="utf-8")
+        self.assertEqual(
+            run(self.primary, "git", "rev-parse", "--is-shallow-repository").stdout.strip(), "true"
+        )
+        local_tip = oid(self.primary, "refs/heads/stale")
+        self.assertEqual(
+            run(self.primary, "git", "merge-base", "--is-ancestor", local_tip, head,
+                check=False).returncode,
+            1,
+        )
+        endpoint = f"repos/example/repo/compare/{local_tip}...{head}?per_page=1"
+        payload = {
+            "status": "ahead", "ahead_by": 1, "behind_by": 0,
+            "base_commit": {"sha": local_tip},
+            "merge_base_commit": {"sha": local_tip},
+        }
+        self.write_fixture(records=[self.merge_record(headRefOid=head)],
+                           rest={endpoint: {"payload": payload}})
+        self.cleanup(self.primary)
+        self.assert_stale_removed()
+        self.assertEqual(self.rest_requests(), [{"method": "GET", "endpoint": endpoint}])
+
+    def test_compare_definitive_negative_keeps_branch_without_incomplete(self) -> None:
+        self.fast_forward()
+        local_tip = oid(self.primary, "refs/heads/stale")
+        missing_head = "e" * 40
+        endpoint = f"repos/example/repo/compare/{local_tip}...{missing_head}?per_page=1"
+        payload = {
+            "status": "behind", "ahead_by": 0, "behind_by": 2,
+            "base_commit": {"sha": local_tip},
+            "merge_base_commit": {"sha": oid(self.primary, "master^")},
+        }
+        self.write_fixture(records=[self.merge_record(headRefOid=missing_head)],
+                           rest={endpoint: {"payload": payload}})
+        result = self.cleanup(self.primary)
+        self.assert_stale_kept()
+        self.assertNotIn("lookup incomplete", result.stdout)
+        self.assertEqual(result.stdout.strip(),
+                         "git sync: cleanup: no usable merge proof; branches removed: 0; worktrees removed: 0")
+        self.assertEqual(self.rest_requests(), [{"method": "GET", "endpoint": endpoint}])
+
+    def test_invalid_compare_evidence_is_incomplete_and_sanitized(self) -> None:
+        self.fast_forward()
+        local_tip = oid(self.primary, "refs/heads/stale")
+        missing_head = "d" * 40
+        endpoint = f"repos/example/repo/compare/{local_tip}...{missing_head}?per_page=1"
+        older = oid(self.primary, "master^")
+        good = {
+            "status": "ahead", "ahead_by": 1, "behind_by": 0,
+            "base_commit": {"sha": local_tip},
+            "merge_base_commit": {"sha": local_tip},
+        }
+        cases = {
+            "wrong-base": {"payload": {**good, "base_commit": {"sha": older}}},
+            "boolean-count": {"payload": {**good, "ahead_by": True}},
+            "inconsistent-behind": {"payload": {
+                "status": "behind", "ahead_by": 0, "behind_by": 2,
+                "base_commit": {"sha": local_tip},
+                "merge_base_commit": {"sha": local_tip},
+            }},
+            "malformed-json": {"raw": "not json"},
+            "request-failure": {"transport_failure": True},
+        }
+        for case, scenario in cases.items():
+            with self.subTest(case=case):
+                run(self.primary, "git", "branch", "-f", "eligible", "master")
+                stale_record = self.merge_record("stale", headRefOid=missing_head)
+                eligible = self.merge_record("eligible")
+                self.write_fixture(records=[stale_record, eligible], rest={endpoint: scenario})
+                result = self.cleanup(self.primary)
+                self.assertIn("lookup incomplete", result.stdout)
+                self.assertFalse(self.branch_exists("eligible"))
+                self.assert_stale_kept()
+                self.assertEqual(self.rest_requests(), [{"method": "GET", "endpoint": endpoint}])
+                self.assertNotIn("private", result.stderr + result.stdout)
+
+    def test_failed_comparison_is_cached_across_pages(self) -> None:
+        self.fast_forward()
+        local_tip = oid(self.primary, "refs/heads/stale")
+        missing_head = "c" * 40
+        endpoint = f"repos/example/repo/compare/{local_tip}...{missing_head}?per_page=1"
+        record = self.merge_record(headRefOid=missing_head)
+        self.write_fixture(
+            responses=[
+                self.page(b0={"nodes": [record], "hasNextPage": True, "endCursor": "cursor-1"}),
+                self.page(b0={"nodes": [record], "hasNextPage": False, "endCursor": None}),
+            ],
+            rest={endpoint: {"transport_failure": True}},
+        )
+        result = self.cleanup(self.primary)
+        self.assert_stale_kept()
+        self.assertIn("lookup incomplete", result.stdout)
+        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual(self.rest_requests(), [{"method": "GET", "endpoint": endpoint}])
+
+    def test_remote_request_budget_and_later_local_proof(self) -> None:
+        self.fast_forward()
+        local_tip = oid(self.primary, "refs/heads/stale")
+        older = oid(self.primary, "master^")
+        heads = [f"{index:040x}" for index in range(1, 12)]
+        unresolved = [
+            self.merge_record("stale", headRefOid=head,
+                              mergedAt=f"2020-01-02T00:00:{index:02d}Z")
+            for index, head in enumerate(heads, start=1)
+        ]
+        rest = {}
+        for head in heads:
+            endpoint = f"repos/example/repo/compare/{local_tip}...{head}?per_page=1"
+            rest[endpoint] = {"payload": {
+                "status": "behind", "ahead_by": 0, "behind_by": 1,
+                "base_commit": {"sha": local_tip},
+                "merge_base_commit": {"sha": older},
+            }}
+        exact = self.merge_record("stale", mergedAt="2020-01-03T00:00:00Z")
+        self.write_fixture(
+            responses=[
+                self.page(b0={"nodes": unresolved, "hasNextPage": True, "endCursor": "cursor-1"}),
+                self.page(b0={"nodes": [exact], "hasNextPage": False, "endCursor": None}),
+            ],
+            rest=rest,
+        )
+        result = self.cleanup(self.primary)
+        self.assert_stale_removed()
+        self.assertIn("lookup incomplete", result.stdout)
+        self.assertEqual(len(self.requests()), 2)
+        requested = [entry["endpoint"] for entry in self.rest_requests()]
+        expected = [
+            f"repos/example/repo/compare/{local_tip}...{head}?per_page=1"
+            for head in reversed(heads[1:])
+        ]
+        self.assertEqual(requested, expected)
+
+    def test_ignored_files_do_not_block_removal(self) -> None:
+        artifact = self.add_ignored_file()
         self.fast_forward()
         self.record_merge()
         self.assertEqual(run(self.linked, "git", "status", "--porcelain").stdout, "")
         self.sync()
-        self.assertEqual(artifact.read_text(encoding="utf-8"), "raw run data\n")
+        self.assert_stale_removed()
+        self.assertFalse(artifact.exists())
+
+    def test_ignored_files_do_not_block_stale_tip_removal(self) -> None:
+        artifact = self.add_ignored_file()
+        head = self.create_merged_pr_above_stale()
+        self.record_merge(headRefOid=head)
+        self.sync()
+        self.assert_stale_removed()
+        self.assertFalse(artifact.exists())
+        self.assertEqual(self.rest_requests(), [])
+
+    def test_ignored_file_does_not_hide_local_changes(self) -> None:
+        ignored = self.add_ignored_file()
+        self.fast_forward()
+        self.record_merge()
+        tracked = self.linked / "tracked.txt"
+        tracked.write_text("local change\n", encoding="utf-8")
+        self.sync()
         self.assert_stale_kept()
+        self.assertEqual(tracked.read_text(encoding="utf-8"), "local change\n")
+        run(self.linked, "git", "checkout", "--", "tracked.txt")
+        untracked = self.linked / "untracked.txt"
+        untracked.write_text("new local data\n", encoding="utf-8")
+        self.sync()
+        self.assert_stale_kept()
+        self.assertEqual(untracked.read_text(encoding="utf-8"), "new local data\n")
+        self.assertTrue(ignored.exists())
 
     def test_dirty_submodule_is_kept(self) -> None:
         run(self.linked, "git", "submodule", "add", str(self.remote), "component")

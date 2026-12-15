@@ -22,6 +22,8 @@ wt config shell install
 
 From a linked worktree, run `wt sync`. It switches the calling shell to the
 master worktree, pulls remote updates, and prunes stale remote-tracking
-references. It preserves local branches and linked worktrees, even after their
-changes are integrated into master. Use Worktrunk's explicit cleanup command
-separately when you want to remove them.
+references. It removes local branches and linked worktrees only when a merged
+GitHub PR and ancestry, reachability and reflog checks prove they are safe to
+remove. Worktrunk performs removal, including hooks and refusals; dirty or
+protected worktrees remain. Ignored-only files can be deleted with a verified
+worktree.
